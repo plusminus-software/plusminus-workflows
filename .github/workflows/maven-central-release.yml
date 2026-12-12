@@ -14,6 +14,13 @@ on:
         required: false
         type: boolean
         default: true
+      # Directory of the Maven project, relative to the repository root, for a
+      # repository that keeps its build in a subdirectory (for example a
+      # monorepo with the reactor in plusminus-backend/).
+      project-dir:
+        required: false
+        type: string
+        default: "."
     secrets:
       MAVEN_CENTRAL_USERNAME:
         required: true
@@ -29,9 +36,17 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    defaults:
+      run:
+        working-directory: ${{ inputs.project-dir }}
     env:
       SNAPSHOT_REPOSITORY: https://central.sonatype.com/repository/maven-snapshots
       RELEASE_REPOSITORY: https://repo1.maven.org/maven2
+      # Points at the last commit whose release run succeeded. Change detection
+      # diffs against it instead of the push's "before" commit: GitHub cancels a
+      # queued run when a newer one queues behind it, and diffing only the
+      # newest push would never deploy the modules the cancelled run changed.
+      DEPLOYED_TAG: deployed/${{ github.ref_name }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -65,64 +80,170 @@ jobs:
           </settings>
           EOF
 
+      # projects.awk reads a help:effective-pom file and prints one line per Maven
+      # project in it: "basedir<TAB>group:artifact:version<TAB>maven.deploy.skip".
+      # help:effective-pom is an aggregator goal, so one call covers a whole
+      # selection (-pl/-amd included) at once.
+      - name: Prepare release helpers
+        run: |
+          cat > "$RUNNER_TEMP/projects.awk" <<'EOF'
+          match($0, /^ *<project[ >]/) && !inproj {
+            match($0, /^ */); ind = RLENGTH; child = ind + 2
+            inproj = 1; inprops = 0; inbuild = 0; g = a = v = dir = ""; skip = "false"; next
+          }
+          inproj {
+            match($0, /^ */); d = RLENGTH
+            if (d == ind && $0 ~ /<\/project>/) { print dir "\t" g ":" a ":" v "\t" skip; inproj = 0; next }
+            if (d == child) {
+              if ($0 ~ /<properties>/) inprops = 1
+              else if ($0 ~ /<\/properties>/) inprops = 0
+              else if ($0 ~ /<build>/) inbuild = 1
+              else if ($0 ~ /<\/build>/) inbuild = 0
+              else if ($0 ~ /<groupId>/) { g = $0; sub(/.*<groupId>/, "", g); sub(/<.*/, "", g) }
+              else if ($0 ~ /<artifactId>/) { a = $0; sub(/.*<artifactId>/, "", a); sub(/<.*/, "", a) }
+              else if ($0 ~ /<version>/) { v = $0; sub(/.*<version>/, "", v); sub(/<.*/, "", v) }
+            }
+            else if (inprops && d == child + 2 && $0 ~ /<maven\.deploy\.skip>true<\/maven\.deploy\.skip>/) skip = "true"
+            # build.directory is <basedir>/target unless a project overrides it.
+            else if (inbuild && d == child + 2 && $0 ~ /<directory>/) { dir = $0; sub(/.*<directory>/, "", dir); sub(/<.*/, "", dir); sub(/\/target$/, "", dir) }
+          }
+          EOF
+
       - name: Resolve target modules
         id: scope
         env:
           INPUT_MODULE: ${{ inputs.module }}
           EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.before }}
           HEAD_SHA: ${{ github.sha }}
+          # The caller's workflow file (in a reusable workflow, workflow_ref names the caller).
+          WORKFLOW_REF: ${{ github.workflow_ref }}
         run: |
+          set -eo pipefail
+          PROJECTS="$RUNNER_TEMP/reactor-projects.tsv"
+          : > "$PROJECTS"
+
+          out() { echo "$1=$2" >> "$GITHUB_OUTPUT"; }
+          all() { echo "$1 -> building all modules"; out modules ""; out none false; exit 0; }
+
+          # list_projects [maven selection args...]: one "dir<TAB>g:a:v<TAB>skip" line
+          # per selected project, in reactor order, dir relative to the project dir.
+          list_projects() {
+            local effective="$RUNNER_TEMP/effective-pom-scope.xml" dir coords skip
+            mvn -B -ntp -q help:effective-pom -Doutput="$effective" "$@"
+            awk -f "$RUNNER_TEMP/projects.awk" "$effective" | while IFS=$'\t' read -r dir coords skip; do
+              if [ ! -f "$dir/pom.xml" ]; then
+                echo "::error::Could not find the directory of $coords (got '$dir'). Does it override build.directory?" >&2
+                exit 1
+              fi
+              printf '%s\t%s\t%s\n' "$(realpath --relative-to=. "$dir")" "$coords" "$skip"
+            done
+          }
+
+          if [ -f pom.xml ]; then MODE=reactor; else MODE=standalone; fi
+          echo "Repository layout: $MODE"
+          out mode "$MODE"
+
+          # A reactor's projects, nested ones included, with their coordinates.
+          # Plan release reuses this list instead of asking Maven per project.
+          if [ "$MODE" == "reactor" ]; then
+            list_projects > "$PROJECTS"
+            echo "Reactor projects:"
+            cut -f1,2 "$PROJECTS"
+          fi
+
           # 1) An explicit module input always wins (manual, targeted release).
           if [ -n "$INPUT_MODULE" ]; then
             echo "Explicit module input: $INPUT_MODULE"
-            echo "modules=$INPUT_MODULE" >> $GITHUB_OUTPUT
+            out modules "$INPUT_MODULE"
+            out none false
             exit 0
           fi
 
-          # 2) Only auto-detect on push. Anything else -> build all (empty).
+          # 2) Only auto-detect on push. Anything else -> build all.
           if [ "$EVENT_NAME" != "push" ]; then
-            echo "No module input and event is '$EVENT_NAME' -> building all modules"
-            echo "modules=" >> $GITHUB_OUTPUT
+            all "No module input and event is '$EVENT_NAME'"
+          fi
+
+          # 3) Diff against the last commit that was deployed successfully (see
+          #    DEPLOYED_TAG). Without one, or after a history rewrite -> build all.
+          BASE_SHA=$(git rev-parse -q --verify "refs/tags/$DEPLOYED_TAG^{commit}" || true)
+          if [ -z "$BASE_SHA" ]; then
+            all "No $DEPLOYED_TAG tag yet, so there is no deploy to compare with"
+          fi
+          if ! git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA"; then
+            all "The last deployed commit $BASE_SHA ($DEPLOYED_TAG) is not an ancestor of $HEAD_SHA"
+          fi
+          echo "Last deployed commit: $BASE_SHA ($DEPLOYED_TAG)"
+
+          mapfile -t CHANGED < <(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
+          echo "Changed files since then:"
+          printf '  %s\n' "${CHANGED[@]}"
+
+          PREFIX=$(git rev-parse --show-prefix)  # project dir from the repository root, "" at the root
+          CALLER_WORKFLOW=${WORKFLOW_REF#*/*/}
+          CALLER_WORKFLOW=${CALLER_WORKFLOW%%@*}
+          IGNORED='\.md$|(^|/)LICENSE$|(^|/)\.gitignore$'
+
+          # The deepest reactor project whose directory holds file $1 ("." = the root).
+          owner() {
+            awk -F'\t' -v f="$1" '
+              BEGIN { best = ""; score = -1 }
+              $1 == "." || index(f, $1 "/") == 1 {
+                s = ($1 == ".") ? 0 : length($1)
+                if (s > score) { best = $1; score = s }
+              }
+              END { print best }' "$PROJECTS"
+          }
+
+          # 4) Map every changed file to the project it belongs to. A file that may
+          #    affect every build (root pom, .mvn/, a file outside any module, the
+          #    calling release workflow) -> build all.
+          UNITS=()
+          for F in "${CHANGED[@]}"; do
+            if [ "$F" == "$CALLER_WORKFLOW" ]; then all "The release workflow $F changed"; fi
+            if [[ "$F" =~ $IGNORED ]]; then continue; fi
+            # Other workflows and repository settings do not change any artifact.
+            if [[ "$F" == .github/* ]]; then continue; fi
+            if [[ "$F" != "$PREFIX"* ]]; then all "$F is outside the Maven project but may affect its build"; fi
+            REL=${F#"$PREFIX"}
+            if [ "$MODE" == "reactor" ]; then
+              UNIT=$(owner "$REL")
+              if [ -z "$UNIT" ] || [ "$UNIT" == "." ]; then all "$F belongs to the root project or the shared build files"; fi
+            else
+              UNIT=${REL%%/*}
+              if [ "$UNIT" == "$REL" ] || [ ! -f "$UNIT/pom.xml" ]; then all "$F is not inside a Maven project"; fi
+            fi
+            UNITS+=("$UNIT")
+          done
+
+          if [ ${#UNITS[@]} -eq 0 ]; then
+            echo "No change since the last deploy affects a published artifact -> nothing to deploy"
+            out modules ""
+            out none true
             exit 0
           fi
 
-          # 3) Unknown/absent base commit (first push, force-push) -> build all.
-          if [ -z "$BASE_SHA" ] || [[ "$BASE_SHA" =~ ^0+$ ]] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
-            echo "Base commit '$BASE_SHA' unavailable -> building all modules"
-            echo "modules=" >> $GITHUB_OUTPUT
-            exit 0
+          mapfile -t UNITS < <(printf '%s\n' "${UNITS[@]}" | sort -u)
+          echo "Changed projects: ${UNITS[*]}"
+
+          # 5) Reactor: redeploy the dependents too. Their published jars were built
+          #    against the old code of the changed projects, and a change can break
+          #    them at runtime (binary compatibility) even when their source still compiles.
+          if [ "$MODE" == "reactor" ]; then
+            # Through a file: a failure inside <(...) would not stop the script.
+            list_projects -pl "$(IFS=,; echo "${UNITS[*]}")" -amd > "$RUNNER_TEMP/selected-projects.tsv"
+            mapfile -t UNITS < <(cut -f1 "$RUNNER_TEMP/selected-projects.tsv")
+            echo "With their dependents: ${UNITS[*]}"
           fi
 
-          CHANGED=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
-          echo "Changed files:"
-          echo "$CHANGED"
-
-          # 4) Root pom / build config / CI change affects everything -> build all.
-          if echo "$CHANGED" | grep -qE '^(pom\.xml|\.mvn/|\.github/)'; then
-            echo "Root or shared build files changed -> building all modules"
-            echo "modules=" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-
-          # 5) Map each changed top-level dir that is a Maven module (has pom.xml).
-          MODULES=$(echo "$CHANGED" | cut -d/ -f1 | sort -u | while read -r d; do
-            if [ -n "$d" ] && [ -f "$d/pom.xml" ]; then echo "$d"; fi
-          done | paste -sd, -)
-
-          # 6) Changes but none inside a module dir -> build all to be safe.
-          if [ -z "$MODULES" ]; then
-            echo "No changed Maven module directories matched -> building all modules"
-            echo "modules=" >> $GITHUB_OUTPUT
-          else
-            echo "Detected changed modules: $MODULES"
-            echo "modules=$MODULES" >> $GITHUB_OUTPUT
-          fi
+          out modules "$(IFS=,; echo "${UNITS[*]}")"
+          out none false
 
       # Everything below works off a "release plan": one line per Maven project
       # ("unit") with its version and the action to take for it. This lets the
       # same deploy/tag/summary steps serve all supported repository layouts:
-      #   - reactor:    root pom.xml aggregates modules (units = reactor modules)
+      #   - reactor:    root pom.xml aggregates modules (units = every reactor
+      #                 project, nested modules included)
       #   - single:     root pom.xml with no <modules>   (one unit: ".")
       #   - standalone: no root pom.xml; every top-level dir with a pom.xml is an
       #                 independent Maven project          (units = those dirs)
@@ -131,23 +252,35 @@ jobs:
       - name: Plan release
         id: plan
         env:
+          MODE: ${{ steps.scope.outputs.mode }}
           MODULES: ${{ steps.scope.outputs.modules }}
+          NONE: ${{ steps.scope.outputs.none }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -eo pipefail
           PLAN="$RUNNER_TEMP/release-plan.tsv"
+          PROJECTS="$RUNNER_TEMP/reactor-projects.tsv"
           : > "$PLAN"
 
-          if [ -f pom.xml ]; then MODE=reactor; else MODE=standalone; fi
-          echo "Repository layout: $MODE"
+          # Nothing changed since the last deploy: an empty plan.
+          if [ "$NONE" == "true" ]; then
+            {
+              echo "mode=$MODE"
+              echo "any_release=false"
+              echo "any_deploy=false"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           # Resolve the units to process (explicit/detected scope wins).
           if [ -n "$MODULES" ]; then
             IFS=',' read -ra UNITS <<< "$MODULES"
           elif [ "$MODE" == "reactor" ]; then
-            # Modules declared in the root pom; none -> single project at root.
-            mapfile -t UNITS < <(mvn -B -ntp -q help:evaluate -Dexpression=project.modules -DforceStdout \
-              | grep -oP '(?<=<string>)[^<]+' || true)
+            # Every project of the reactor, nested modules included: -pl selects
+            # an aggregator without its modules, so listing only the root's
+            # <modules> would leave the children of a nested aggregator out.
+            # No modules -> single project at root.
+            mapfile -t UNITS < <(awk -F'\t' '$1 != "." { print $1 }' "$PROJECTS")
             if [ ${#UNITS[@]} -eq 0 ]; then
               UNITS=(.)
             fi
@@ -188,17 +321,26 @@ jobs:
           }
 
           plan_unit() { # $1=pom dir, $2=what to do if the release version is already on Central: fail|skip
-            local unit="$1" on_published="$2" version action
-            version=$(mvn -B -ntp -q -f "$unit/pom.xml" help:evaluate -Dexpression=project.version -DforceStdout | tr -d '[:space:]')
-            if [[ "$version" == *-SNAPSHOT ]]; then
+            local unit="$1" on_published="$2" version action known unit_coords="" deploy_skip=false
+            # Reactor projects are already listed with their coordinates; ask Maven only for the rest.
+            known=$(awk -F'\t' -v d="$unit" '$1 == d { print $2 "\t" $3; exit }' "$PROJECTS")
+            if [ -n "$known" ]; then
+              IFS=$'\t' read -r unit_coords deploy_skip <<< "$known"
+              version=${unit_coords##*:}
+            else
+              version=$(mvn -B -ntp -q -f "$unit/pom.xml" help:evaluate -Dexpression=project.version -DforceStdout | tr -d '[:space:]')
+            fi
+            if [ "$deploy_skip" == "true" ]; then
+              # maven.deploy.skip=true (for example an aggregator pom): never uploaded.
+              action=skip-deploy-skip
+            elif [[ "$version" == *-SNAPSHOT ]]; then
               action=deploy-snapshot
               ANY_DEPLOY=true
             elif [ "$EVENT_NAME" == "workflow_dispatch" ]; then
               # Central never accepts the same release version twice, and one
               # duplicate fails the whole upload. Check here, before anything
               # is built or published.
-              local unit_coords
-              unit_coords=$(coords "$unit" "$version")
+              if [ -z "$unit_coords" ]; then unit_coords=$(coords "$unit" "$version"); fi
               if published_on_central "$unit_coords"; then
                 if [ "$on_published" == "fail" ]; then
                   echo "::error::$unit_coords is already published on Maven Central. Bump the version and try again."
@@ -226,6 +368,8 @@ jobs:
           fi
 
           for UNIT in "${UNITS[@]}"; do
+            # The root is planned above; -amd lists it again when the modules inherit from it.
+            if [ "$MODE" == "reactor" ] && [ "$UNIT" == "." ] && [ "${UNITS[0]}" != "." ]; then continue; fi
             plan_unit "$UNIT" fail
           done
 
@@ -278,27 +422,13 @@ jobs:
 
           # expect ACTION [maven selection args...]: append "g:a:v<TAB>ACTION" for every
           # project the same selection deploys, minus projects with maven.deploy.skip=true.
-          # help:effective-pom is an aggregator goal, so one call covers the whole selection.
+          # projects.awk comes from "Prepare release helpers".
           expect() {
             local action="$1" effective="$RUNNER_TEMP/effective-pom.xml"
             shift
             mvn -B -ntp -q help:effective-pom -Doutput="$effective" "$@"
-            awk '
-              match($0, /^ *<project[ >]/) && !inproj {
-                match($0, /^ */); ind = RLENGTH; child = ind + 2
-                inproj = 1; inprops = 0; g = a = v = ""; skip = "false"; next
-              }
-              inproj {
-                match($0, /^ */); d = RLENGTH
-                if (d == ind && $0 ~ /<\/project>/) { print g ":" a ":" v "\t" skip; inproj = 0; next }
-                if (d == child) {
-                  if ($0 ~ /<properties>/) inprops = 1
-                  else if ($0 ~ /<\/properties>/) inprops = 0
-                  else if ($0 ~ /<groupId>/) { g = $0; sub(/.*<groupId>/, "", g); sub(/<.*/, "", g) }
-                  else if ($0 ~ /<artifactId>/) { a = $0; sub(/.*<artifactId>/, "", a); sub(/<.*/, "", a) }
-                  else if ($0 ~ /<version>/) { v = $0; sub(/.*<version>/, "", v); sub(/<.*/, "", v) }
-                } else if (inprops && d == child + 2 && $0 ~ /<maven\.deploy\.skip>true<\/maven\.deploy\.skip>/) skip = "true"
-              }' "$effective" | awk -F'\t' -v action="$action" '$2 == "false" { print $1 "\t" action }' >> "$EXPECTED"
+            awk -f "$RUNNER_TEMP/projects.awk" "$effective" \
+              | awk -F'\t' -v action="$action" '$3 == "false" { print $2 "\t" action }' >> "$EXPECTED"
           }
 
           if [ "$MODE" == "reactor" ]; then
@@ -307,18 +437,15 @@ jobs:
             # "Build and test all modules", so they are skipped here. No -am:
             # it would pull dependency modules into the upload too (their
             # artifacts are already in the local repository from `install`).
+            # Always -pl, even for "." alone: a bare `mvn deploy` would deploy
+            # every module of the reactor with this action's flags.
             for ACTION in deploy-snapshot deploy-release; do
               PL=$(awk -F'\t' -v a="$ACTION" '$3==a{print $1}' "$PLAN" | paste -sd, -)
               if [ -z "$PL" ]; then continue; fi
               if [ "$ACTION" == "deploy-snapshot" ]; then FLAGS=("${SNAPSHOT_FLAGS[@]}"); else FLAGS=("${RELEASE_FLAGS[@]}"); fi
               echo "::group::Deploy ($ACTION): $PL"
-              if [ "$PL" == "." ]; then
-                mvn -B -ntp deploy -DskipTests "${FLAGS[@]}"
-                expect "$ACTION"
-              else
-                mvn -B -ntp deploy -DskipTests "${FLAGS[@]}" -pl "$PL"
-                expect "$ACTION" -pl "$PL"
-              fi
+              mvn -B -ntp deploy -DskipTests "${FLAGS[@]}" -pl "$PL"
+              expect "$ACTION" -pl "$PL"
               echo "::endgroup::"
             done
           else
@@ -444,12 +571,16 @@ jobs:
           fi
 
           UNIQ_VERSIONS=$(cut -f2 "$DEPLOYED" | sort -u | wc -l)
+          ONLY_SNAPSHOTS=true
+          if awk -F'\t' '$3 != "deploy-snapshot"' "$DEPLOYED" | grep -q .; then ONLY_SNAPSHOTS=false; fi
 
-          # A full reactor build where every deployed module shares one version
-          # gets a single unprefixed tag (classic multimodule release). Anything
-          # else gets one module-prefixed tag per deployed unit, so independent
-          # projects (and mixed-version reactors) never collide.
-          if [ "$MODE" == "reactor" ] && [ -z "$SCOPE" ] && [ "$UNIQ_VERSIONS" -eq 1 ]; then
+          # A reactor run where every deployed module shares one version gets a
+          # single unprefixed tag: a full build (classic multimodule release), or
+          # a scoped snapshot deploy (the commit sha keeps the tag unique, and the
+          # job summary lists the modules). Anything else gets one module-prefixed
+          # tag per deployed unit, so independent projects (and mixed-version
+          # reactors) never collide.
+          if [ "$MODE" == "reactor" ] && [ "$UNIQ_VERSIONS" -eq 1 ] && { [ -z "$SCOPE" ] || $ONLY_SNAPSHOTS; }; then
             create_tag "$(tag_name "$(cut -f2 "$DEPLOYED" | head -n1)")"
           else
             while IFS=$'\t' read -r -u3 UNIT VERSION ACTION; do
@@ -459,9 +590,25 @@ jobs:
             done 3< "$DEPLOYED"
           fi
 
+      # Move DEPLOYED_TAG to this commit, so the next push deploys whatever
+      # changed after it. Only after everything above succeeded (a failed run
+      # leaves the tag behind, and the next run deploys its changes again), and
+      # not for a run limited to an explicit module input, which deployed only
+      # part of what changed.
+      - name: Record the deployed commit
+        if: inputs.module == ''
+        env:
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -eo pipefail
+          git tag -f "$DEPLOYED_TAG" "$HEAD_SHA"
+          git push -f origin "refs/tags/$DEPLOYED_TAG"
+          echo "$DEPLOYED_TAG -> $HEAD_SHA"
+
       - name: Publish job summary
         env:
           ANY_DEPLOY: ${{ steps.plan.outputs.any_deploy }}
+          NONE: ${{ steps.scope.outputs.none }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -eo pipefail
@@ -485,10 +632,18 @@ jobs:
               deploy-snapshot) TYPE=SNAPSHOT; STATUS=published ;;
               deploy-release)  TYPE=RELEASE;  STATUS=published ;;
               skip-published)  TYPE=RELEASE;  STATUS="already on Central" ;;
+              skip-deploy-skip)
+                if [[ "$VERSION" == *-SNAPSHOT ]]; then TYPE=SNAPSHOT; else TYPE=RELEASE; fi
+                STATUS="not published (maven.deploy.skip)" ;;
               *)               TYPE=RELEASE;  STATUS=skipped; ANY_SKIPPED=true ;;
             esac
             echo "| \`$NAME\` | $VERSION | $TYPE | $STATUS |" >> "$GITHUB_STEP_SUMMARY"
           done 3< "$PLAN"
+
+          if [ "$NONE" == "true" ]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "No change since the last deployed commit (\`$DEPLOYED_TAG\`) affects a published artifact. Run the workflow manually to deploy everything." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
           if [ -s "$TAGS" ]; then
             echo "" >> "$GITHUB_STEP_SUMMARY"
